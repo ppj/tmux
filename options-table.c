@@ -1,4 +1,4 @@
-/* $OpenBSD: options-table.c,v 1.255 2026/10/26 10:38:16 nicm Exp $ */
+/* $OpenBSD: options-table.c,v 1.260 2026/12/04 13:51:23 nicm Exp $ */
 
 /*
  * Copyright (c) 2011 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -66,6 +66,10 @@ static const char *options_table_cursor_style_list[] = {
 	"default", "blinking-block", "block", "blinking-underline", "underline",
 	"blinking-bar", "bar", NULL
 };
+static const char *options_table_copy_cursor_style_list[] = {
+	"inherit", "default", "blinking-block", "block", "blinking-underline",
+	"underline", "blinking-bar", "bar", NULL
+};
 static const char *options_table_pane_scrollbars_list[] = {
 	"off", "modal", "on", "auto-hide", NULL
 };
@@ -81,6 +85,9 @@ static const char *options_table_pane_border_indicators_list[] = {
 static const char *options_table_pane_border_lines_list[] = {
 	"single", "double", "heavy", "simple", "number", "spaces", "none",
 	"rounded", NULL
+};
+static const char *options_table_pane_border_type_list[] = {
+	"joined", "separate", "separate-active", NULL
 };
 static const char *options_table_menu_border_lines_list[] = {
 	"single", "double", "heavy", "simple", "rounded", "padded", "none", NULL
@@ -331,6 +338,7 @@ const struct options_name_map options_other_names[] = {
 	{ "display-panes-active-color", "display-panes-active-colour" },
 	{ "clock-mode-color", "clock-mode-colour" },
 	{ "cursor-color", "cursor-colour" },
+	{ "copy-mode-cursor-color", "copy-mode-cursor-colour" },
 	{ "prompt-cursor-color", "prompt-cursor-colour" },
 	{ "prompt-command-cursor-color", "prompt-command-cursor-colour" },
 	{ "pane-colors", "pane-colours" },
@@ -428,6 +436,13 @@ const struct options_table_entry options_table[] = {
 	  .scope = OPTIONS_TABLE_SERVER,
 	  .default_str = TMUX_TERM,
 	  .text = "Default for the 'TERM' environment variable."
+	},
+
+	{ .name = "disable-backoff",
+	  .type = OPTIONS_TABLE_FLAG,
+	  .scope = OPTIONS_TABLE_SERVER,
+	  .default_num = 0,
+	  .text = "Whether to disable output backoff for slow clients."
 	},
 
 	{ .name = "editor",
@@ -1037,6 +1052,14 @@ const struct options_table_entry options_table[] = {
 		  "Applications inside panes can use the mouse even when 'off'."
 	},
 
+	{ .name = "mouse-pointer",
+	  .type = OPTIONS_TABLE_FLAG,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .default_num = 0,
+	  .text = "Whether to change the mouse pointer shape on terminals "
+		  "that support it."
+	},
+
 	{ .name = "prefix",
 	  .type = OPTIONS_TABLE_KEY,
 	  .scope = OPTIONS_TABLE_SESSION,
@@ -1487,7 +1510,7 @@ const struct options_table_entry options_table[] = {
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_WINDOW,
 	  .default_str = "#[align=right]"
-	                 "#{pane_unzoomed_width}x#{pane_unzoomed_height}",
+			 "#{pane_unzoomed_width}x#{pane_unzoomed_height}",
 	  .text = "Format of text shown by 'display-panes', expanded for each "
 		  "pane."
 	},
@@ -1500,6 +1523,22 @@ const struct options_table_entry options_table[] = {
 	  .default_num = 1000,
 	  .unit = "milliseconds",
 	  .text = "Time for which 'display-panes' should show pane numbers."
+	},
+
+	{ .name = "copy-mode-cursor-colour",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .flags = OPTIONS_TABLE_IS_COLOUR,
+	  .default_str = "",
+	  .text = "Colour of the cursor in copy mode."
+	},
+
+	{ .name = "copy-mode-cursor-style",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .choices = options_table_copy_cursor_style_list,
+	  .default_num = 0,
+	  .text = "Style of the cursor in copy mode."
 	},
 
 	{ .name = "copy-mode-match-style",
@@ -1527,6 +1566,13 @@ const struct options_table_entry options_table[] = {
 	  .flags = OPTIONS_TABLE_IS_STYLE,
 	  .separator = ",",
 	  .text = "Style of the marked line in copy mode."
+	},
+
+	{ .name = "copy-mode-pointer-shape",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
+	  .default_str = "xterm",
+	  .text = "Format of the mouse pointer shape in copy mode."
 	},
 
 	{ .name = "copy-mode-position-format",
@@ -1760,6 +1806,17 @@ const struct options_table_entry options_table[] = {
 	  .text = "Style of the pane status lines."
 	},
 
+	{ .name = "pane-border-type",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .choices = options_table_pane_border_type_list,
+	  .default_num = PANE_BORDER_TYPE_JOINED,
+	  .text = "How pane borders are drawn: 'joined' shares borders "
+		  "between adjacent panes, 'separate' draws a full border "
+		  "around each pane, 'separate-active' uses the same layout "
+		  "but only draws the border around the active pane."
+	},
+
 	{ .name = "pane-colours",
 	  .type = OPTIONS_TABLE_COLOUR,
 	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
@@ -1801,6 +1858,23 @@ const struct options_table_entry options_table[] = {
 	  .choices = options_table_pane_scrollbars_position_list,
 	  .default_num = PANE_SCROLLBARS_RIGHT,
 	  .text = "Pane scrollbar position."
+	},
+
+	{ .name = "pointer-shape",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
+	  .default_str = "#{?#{&&:#{border_side},"
+			 "#{||:#{==:#{mouse_location},Border},"
+			 "#{==:#{mouse_location},SideStatusBorder}}},"
+			 "#{?#{&&:#{pane_floating_flag},"
+			 "#{==:#{border_side},Top}},fleur,"
+			 "#{?#{||:#{==:#{border_side},Left},"
+			 "#{==:#{border_side},Right}},"
+			 "sb_h_double_arrow,sb_v_double_arrow}},"
+			 "#{?#{&&:#{==:#{mouse_location},Pane},"
+			 "#{&&:#{mouse_meta},#{pane_floating_flag}}},"
+			 "fleur,left_ptr}}",
+	  .text = "Format of the mouse pointer shape."
 	},
 
 	{ .name = "remain-on-exit",
@@ -1849,6 +1923,15 @@ const struct options_table_entry options_table[] = {
 	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
 	  .default_num = 0,
 	  .text = "Whether typing should be sent to all panes simultaneously."
+	},
+
+	{ .name = "tiled-layout-min-columns",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .minimum = 1,
+	  .maximum = USHRT_MAX,
+	  .default_num = 1,
+	  .text = "Minimum number of columns in the 'tiled' layout. "
 	},
 
 	{ .name = "tiled-layout-max-columns",
