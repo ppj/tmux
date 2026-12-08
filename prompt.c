@@ -68,7 +68,7 @@ struct prompt {
 
 	struct prompt_completion *complete_list;
 	u_int			  complete_size;
-	u_int			  complete_width; /* includes separators */
+	u_int			  complete_width;
 };
 
 struct prompt_layout {
