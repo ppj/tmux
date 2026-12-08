@@ -26,6 +26,13 @@
 
 #include "tmux.h"
 
+/* An inline completion and its formatted label. */
+struct prompt_completion {
+	char	*word;		/* text to insert */
+	char	*label;		/* expanded display format */
+	u_int	 width;		/* label width in cells */
+};
+
 struct prompt {
 	char			 *string;
 	struct utf8_data	 *buffer;
@@ -38,6 +45,7 @@ struct prompt {
 	void			 *data;
 
 	char			 *message_format;
+	char			 *completion_format;
 	int			  keys;
 	char			 *word_separators;
 	struct grid_cell	  style;
@@ -58,9 +66,9 @@ struct prompt {
 	u_int			  hindex[PROMPT_NTYPES];
 	struct utf8_data	 *copied;
 
-	char			**complete_list;
+	struct prompt_completion *complete_list;
 	u_int			  complete_size;
-	char			 *complete_display;
+	u_int			  complete_width; /* includes separators */
 };
 
 struct prompt_layout {
@@ -76,6 +84,7 @@ struct prompt_layout {
 
 	u_int			 input_offset;
 	u_int			 input_width;
+	u_int			 completion_width; /* visible cells */
 };
 
 static char	*prompt_complete(struct prompt *, const char *, u_int);
@@ -152,6 +161,8 @@ prompt_set_options(struct prompt_create_data *pd, struct session *s)
 	style_apply(&gc, oo, "prompt-command-cursor-colour", NULL);
 	pd->command_ccolour = gc.fg;
 	pd->message_format = options_get_string(oo, "message-format");
+	pd->completion_format = options_get_string(oo,
+	    "prompt-completion-format");
 	pd->keys = options_get_number(oo, "status-keys");
 	pd->word_separators = options_get_string(oo, "word-separators");
 }
@@ -211,6 +222,7 @@ prompt_create(const struct prompt_create_data *pd)
 	pr->cmode = pd->cmode;
 	pr->command_cmode = pd->command_cmode;
 	pr->message_format = xstrdup(pd->message_format);
+	pr->completion_format = xstrdup(pd->completion_format);
 	pr->keys = pd->keys;
 	pr->word_separators = xstrdup(pd->word_separators);
 
@@ -226,6 +238,7 @@ prompt_free(struct prompt *pr)
 		if (pr->freecb != NULL && pr->data != NULL)
 			pr->freecb(pr->data);
 		free(pr->message_format);
+		free(pr->completion_format);
 		free(pr->style_str);
 		free(pr->command_style_str);
 		free(pr->word_separators);
@@ -382,35 +395,32 @@ prompt_redraw_quote(const struct prompt *pr, u_int pcursor, u_int input_x,
 
 /* Draw the stored completion matches. */
 static void
-prompt_draw_complete(struct prompt *pr, struct screen_write_ctx *ctx, u_int ax,
-    u_int aw, u_int cx, u_int py, const struct grid_cell *base)
+prompt_draw_complete(struct prompt *pr, struct screen_write_ctx *ctx,
+    struct prompt_layout *pl, u_int py, const struct grid_cell *base)
 {
-	struct grid_cell	 gc;
-	struct utf8_data	*ud;
-	u_int			 avail, width, i;
+	struct prompt_completion	*match;
+	u_int				 avail = pl->completion_width;
+	u_int				 cx = pl->cursor_x, i, width;
 
-	if (pr->complete_display == NULL)
-		return;
-	if (pr->index != utf8_strlen(pr->buffer))
-		return;
-	if (cx < ax || cx - ax >= aw)
-		return;
-	avail = aw - (cx - ax);
+	for (i = 0; i < pr->complete_size && avail != 0; i++) {
+		match = &pr->complete_list[i];
+		if (match->width == 0)
+			continue;
 
-	memcpy(&gc, base, sizeof gc);
-	gc.attr |= GRID_ATTR_UNDERSCORE;
-	screen_write_cursormove(ctx, cx, py, 0);
-
-	width = 0;
-	ud = utf8_fromcstr(pr->complete_display);
-	for (i = 0; ud[i].size != 0; i++) {
-		if (width + ud[i].width > avail)
+		/* Keep the separator in the prompt style. */
+		screen_write_cursormove(ctx, cx, py, 0);
+		prompt_draw_space(ctx, base);
+		cx++;
+		if (--avail == 0)
 			break;
-		utf8_copy(&gc.data, &ud[i]);
-		screen_write_cell(ctx, &gc);
-		width += ud[i].width;
+		width = match->width;
+		if (width > avail)
+			width = avail;
+		screen_write_cursormove(ctx, cx, py, 0);
+		format_draw(ctx, base, width, match->label, NULL, 0);
+		cx += width;
+		avail -= width;
 	}
-	free(ud);
 }
 
 /* Create the prompt format tree using the current input. */
@@ -540,13 +550,12 @@ prompt_layout(struct prompt *pr, u_int ax, u_int aw, struct prompt_layout *pl,
 	    pl->cursor_x == pl->content_width &&
 	    pl->content_width < aw)
 		pl->content_width++;
-	if (pr->complete_display != NULL &&
-	    pr->index == utf8_strlen(pr->buffer) &&
-	    pl->cursor_x < aw) {
+	if (pr->complete_width != 0 && pl->cursor_x < aw) {
 		avail = aw - pl->cursor_x;
-		width = utf8_cstrwidth(pr->complete_display);
+		width = pr->complete_width;
 		if (width > avail)
 			width = avail;
+		pl->completion_width = width;
 		end = pl->cursor_x + width;
 		if (end > pl->content_width)
 			pl->content_width = end;
@@ -577,35 +586,30 @@ prompt_layout(struct prompt *pr, u_int ax, u_int aw, struct prompt_layout *pl,
 
 /* Choose a completion from a mouse position. */
 static enum prompt_key_result
-prompt_mouse_complete(struct prompt *pr, u_int x, u_int cx, u_int ax, u_int aw,
+prompt_mouse_complete(struct prompt *pr, struct prompt_layout *pl, u_int x,
     int *redraw)
 {
-	char	*replace;
-	u_int	 avail, clicked, end, i, start, width;
+	struct prompt_completion	*match;
+	char				*replace;
+	u_int				 clicked, end, i, start;
 
-	if (pr->complete_display == NULL || pr->complete_size == 0)
+	if (x < pl->cursor_x)
 		return (PROMPT_KEY_NOT_HANDLED);
-	if (pr->index != utf8_strlen(pr->buffer))
-		return (PROMPT_KEY_NOT_HANDLED);
-	if (cx < ax || cx - ax >= aw || x < cx)
-		return (PROMPT_KEY_NOT_HANDLED);
-
-	avail = aw - (cx - ax);
-	clicked = x - cx;
-	width = utf8_cstrwidth(pr->complete_display);
-	if (width > avail)
-		width = avail;
-	if (clicked >= width)
+	clicked = x - pl->cursor_x;
+	if (clicked >= pl->completion_width)
 		return (PROMPT_KEY_NOT_HANDLED);
 
 	end = 0;
 	for (i = 0; i < pr->complete_size; i++) {
+		match = &pr->complete_list[i];
+		if (match->width == 0)
+			continue;
 		start = end + 1;
-		end = start + utf8_cstrwidth(pr->complete_list[i]);
+		end = start + match->width;
 		if (clicked < start || clicked >= end)
 			continue;
 
-		xasprintf(&replace, "%s ", pr->complete_list[i]);
+		xasprintf(&replace, "%s ", match->word);
 		if (prompt_replace_complete(pr, replace)) {
 			prompt_clear_complete(pr);
 			if (redraw != NULL)
@@ -682,8 +686,7 @@ prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
 		prompt_redraw_quote(pr, pcursor, pl.input_x, ctx,
 		    pl.input_offset, pl.input_width, &width, &gc);
 
-		prompt_draw_complete(pr, ctx, pl.content_x, pl.content_width,
-		    pl.cursor_x, py, &gc);
+		prompt_draw_complete(pr, ctx, &pl, py, &gc);
 	}
 	free(expanded);
 }
@@ -713,8 +716,7 @@ prompt_mouse(struct prompt *pr, u_int x, u_int ax, u_int aw, int *redraw)
 	if (pr->flags & PROMPT_QUOTENEXT)
 		pwidth++;
 
-	result = prompt_mouse_complete(pr, x, pl.cursor_x, pl.content_x,
-	    pl.content_width, redraw);
+	result = prompt_mouse_complete(pr, &pl, x, redraw);
 	if (result != PROMPT_KEY_NOT_HANDLED)
 		return (result);
 
@@ -1031,7 +1033,7 @@ static int
 prompt_replace_complete(struct prompt *pr, const char *s)
 {
 	char			 word[64], *allocated = NULL;
-	size_t			 size, n, off, idx, used;
+	size_t			 size, n, start, end, idx, used, tail;
 	struct utf8_data	*first, *last, *ud;
 
 	/* Work out where the cursor currently is. */
@@ -1066,32 +1068,29 @@ prompt_replace_complete(struct prompt *pr, const char *s)
 		if (ud != last)
 			return (0);
 		word[used] = '\0';
-	}
 
-	/* Try to complete it. */
-	if (s == NULL) {
 		allocated = prompt_complete(pr, word, first - pr->buffer);
 		if (allocated == NULL)
 			return (0);
 		s = allocated;
 	}
 
-	/* Trim out word. */
-	n = size - (last - pr->buffer) + 1; /* with \0 */
-	memmove(first, last, n * sizeof *pr->buffer);
-	size -= last - first;
-
-	/* Insert the new word. */
-	size += strlen(s);
-	off = first - pr->buffer;
-	pr->buffer = xreallocarray(pr->buffer, size + 1,
-	    sizeof *pr->buffer);
-	first = pr->buffer + off;
-	memmove(first + strlen(s), first, n * sizeof *pr->buffer);
-	for (idx = 0; idx < strlen(s); idx++)
-		utf8_set(&first[idx], s[idx]);
-	pr->index = (first - pr->buffer) + strlen(s);
-
+	/* Make room for the replacement, keeping the rest of the input. */
+	ud = utf8_fromcstr(s);
+	n = utf8_strlen(ud);
+	start = first - pr->buffer;
+	end = last - pr->buffer;
+	tail = size - end + 1; /* includes terminator */
+	if (n > end - start) {
+		pr->buffer = xreallocarray(pr->buffer, start + n + tail,
+		    sizeof *pr->buffer);
+	}
+	first = pr->buffer + start;
+	if (n != end - start)
+		memmove(first + n, pr->buffer + end, tail * sizeof *first);
+	memcpy(first, ud, n * sizeof *first);
+	pr->index = start + n;
+	free(ud);
 	free(allocated);
 	return (1);
 }
@@ -1655,25 +1654,19 @@ prompt_complete_commands(u_int *size, const char *s, int at_start)
 	return (list);
 }
 
-/* Find longest prefix. */
-static char *
-prompt_complete_prefix(char **list, u_int size)
+/* Find the common prefix length of the sorted matches. */
+static size_t
+prompt_complete_prefix(const char *first, const char *last, size_t len)
 {
-	char	 *out;
-	u_int	  i;
-	size_t	  j;
+	size_t	i;
 
-	if (list == NULL || size == 0)
-		return (NULL);
-	out = xstrdup(list[0]);
-	for (i = 1; i < size; i++) {
-		for (j = 0; out[j] != '\0' && list[i][j] != '\0'; j++) {
-			if (out[j] != list[i][j])
-				break;
-		}
-		out[j] = '\0';
-	}
-	return (out);
+	for (i = len; first[i] != '\0' && first[i] == last[i]; i++)
+		/* nothing */;
+
+	/* Keep only complete UTF-8 characters. */
+	while (i > len && (first[i] & 0xc0) == 0x80)
+		i--;
+	return (i);
 }
 
 /* Sort complete list. */
@@ -1691,49 +1684,50 @@ prompt_clear_complete(struct prompt *pr)
 {
 	u_int	i;
 
-	for (i = 0; i < pr->complete_size; i++)
-		free(pr->complete_list[i]);
+	for (i = 0; i < pr->complete_size; i++) {
+		free(pr->complete_list[i].word);
+		free(pr->complete_list[i].label);
+	}
 	free(pr->complete_list);
 	pr->complete_list = NULL;
 	pr->complete_size = 0;
-
-	free(pr->complete_display);
-	pr->complete_display = NULL;
+	pr->complete_width = 0;
 }
 
-/*
- * Store the match list for inline display and build the dim suffix string: a
- * leading space then the matches separated by spaces.
- */
+/* Format and store each match for drawing and mouse selection. */
 static void
-prompt_store_complete(struct prompt *pr, char **list, u_int size)
+prompt_store_complete(struct prompt *pr, char **list, u_int size,
+    const char *prefix, size_t len)
 {
-	char	*display, *cp;
-	u_int	 i;
+	struct prompt_completion	*match;
+	struct format_tree		*ft;
+	u_int				 i;
 
-	prompt_clear_complete(pr);
-	pr->complete_list = list;
+	pr->complete_list = xcalloc(size, sizeof *pr->complete_list);
 	pr->complete_size = size;
 
-	display = xstrdup("");
+	ft = prompt_format_tree(pr);
+	format_add(ft, "completion_prefix", "%s", prefix);
 	for (i = 0; i < size; i++) {
-		xasprintf(&cp, "%s %s", display, list[i]);
-		free(display);
-		display = cp;
+		match = &pr->complete_list[i];
+		match->word = list[i];
+		format_add(ft, "completion_suffix", "%s", list[i] + len);
+		match->label = format_expand(ft, pr->completion_format);
+		match->width = format_width(match->label);
+		if (match->width != 0)
+			pr->complete_width += 1 + match->width;
 	}
-	pr->complete_display = display;
+	format_free(ft);
+	free(list);
 }
 
-/*
- * Complete word. Returns the text to insert when a unique match or a longer
- * common prefix is available; otherwise stores the match list for inline
- * display (and returns NULL) or returns NULL if there is nothing to do.
- */
+/* Complete the word or store the matches for inline display. */
 static char *
 prompt_complete(struct prompt *pr, const char *word, u_int offset)
 {
 	char	**list = NULL, *out = NULL;
 	u_int	  size = 0, i;
+	size_t	  len, prefix;
 
 	if (pr->type != PROMPT_TYPE_COMMAND || *word == '\0')
 		return (NULL);
@@ -1749,24 +1743,21 @@ prompt_complete(struct prompt *pr, const char *word, u_int offset)
 
 	if (size == 1)
 		xasprintf(&out, "%s ", list[0]);
-	else
-		out = prompt_complete_prefix(list, size);
-	if (out != NULL && strcmp(word, out) == 0) {
-		free(out);
-		out = NULL;
+	else {
+		len = strlen(word);
+		prefix = prompt_complete_prefix(list[0], list[size - 1], len);
+		if (prefix > len)
+			out = xstrndup(list[0], prefix);
+		else if (pr->buffer[pr->index].size == 0) {
+			/* Show choices only at the end of the input. */
+			prompt_store_complete(pr, list, size, word, len);
+			return (NULL);
+		}
 	}
-
-	if (out != NULL || size <= 1) {
-		/* Inserting (or nothing to show): drop the list. */
-		for (i = 0; i < size; i++)
-			free(list[i]);
-		free(list);
-		return (out);
-	}
-
-	/* Multiple matches but nothing to insert: keep them for redraw. */
-	prompt_store_complete(pr, list, size);
-	return (NULL);
+	for (i = 0; i < size; i++)
+		free(list[i]);
+	free(list);
+	return (out);
 }
 
 

@@ -1300,6 +1300,14 @@ const struct options_table_entry options_table[] = {
 		  "pane."
 	},
 
+	{ .name = "prompt-completion-format",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .default_str = "#[fg=thememagenta]#{q/e:completion_prefix}"
+			 "#[default,underscore]#{q/e:completion_suffix}",
+	  .text = "Format of each inline command prompt completion."
+	},
+
 	{ .name = "prompt-cursor-colour",
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_SESSION,
