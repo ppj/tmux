@@ -28,9 +28,9 @@
 
 /* An inline completion and its formatted label. */
 struct prompt_completion {
-	char	*word;		/* text to insert */
-	char	*label;		/* expanded display format */
-	u_int	 width;		/* label width in cells */
+	char	*word;
+	char	*label;
+	u_int	 width;
 };
 
 struct prompt {
@@ -84,7 +84,7 @@ struct prompt_layout {
 
 	u_int			 input_offset;
 	u_int			 input_width;
-	u_int			 completion_width; /* visible cells */
+	u_int			 completion_width;
 };
 
 static char	*prompt_complete(struct prompt *, const char *, u_int);
@@ -407,7 +407,6 @@ prompt_draw_complete(struct prompt *pr, struct screen_write_ctx *ctx,
 		if (match->width == 0)
 			continue;
 
-		/* Keep the separator in the prompt style. */
 		screen_write_cursormove(ctx, cx, py, 0);
 		prompt_draw_space(ctx, base);
 		cx++;
